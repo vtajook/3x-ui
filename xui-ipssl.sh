@@ -21,7 +21,10 @@ SELF=/usr/local/bin/xui-ipssl
 XUI_BIN=/usr/local/x-ui/x-ui
 DB=/etc/x-ui/x-ui.db
 RAW_URL=https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.sh
-PF=""; STOPPED=""
+PF=""; STOPPED=""; XUI_STOPPED=0
+# renew when less than this many seconds are left
+RENEW_BEFORE=172800   # 2 days (scheduled, at RENEW_HOUR)
+URGENT_BEFORE=129600  # 36 h  (retry every hour if scheduled renew failed)
 # capture env overrides before the config file is sourced
 ENV_IP="${IP:-}"; ENV_RENEW_HOUR="${RENEW_HOUR:-}"; ENV_EMAIL="${EMAIL:-}"
 ENV_TG_TOKEN="${TG_TOKEN:-}"; ENV_TG_CHAT="${TG_CHAT:-}"
@@ -108,21 +111,42 @@ ensure_acme(){
 }
 
 # ---------------- port 80 / firewall ----------------
+port80_owner(){
+  ss -Hltnp 'sport = :80' 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2
+}
 free_port80(){
-  STOPPED=""
-  local who
-  who=$(ss -Hltnp 'sport = :80' 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2)
+  STOPPED=""; XUI_STOPPED=0
+  local who i
+  who=$(port80_owner)
   [ -z "$who" ] && return 0
   case "$who" in
+    xray*|x-ui*)
+      log "port 80 used by $who -> stopping x-ui panel"
+      systemctl stop x-ui 2>/dev/null || rc-service x-ui stop 2>/dev/null
+      XUI_STOPPED=1
+      pkill -f 'xray-linux' 2>/dev/null
+      for i in $(seq 1 15); do [ -z "$(port80_owner)" ] && break; sleep 1; done
+      ;;
     nginx|apache2|httpd|caddy|lighttpd|haproxy)
-      systemctl stop "$who" 2>/dev/null && STOPPED="$who" && log "stopped $who for HTTP challenge";;
+      systemctl stop "$who" 2>/dev/null && STOPPED="$who" && log "stopped $who for HTTP challenge"
+      sleep 1;;
     *)
-      err "Port 80 is used by '$who'. Let's Encrypt needs port 80 free for ~10 seconds."
-      [ "${who#xray}" != "$who" ] && warn "An Xray inbound is on port 80. Move it to another port first."
+      err "Port 80 is used by '$who' (not x-ui). Stop it first."
       log "port 80 busy by $who"; return 1;;
   esac
+  who=$(port80_owner)
+  if [ -n "$who" ]; then
+    err "Port 80 is still busy ($who)"; log "port 80 still busy by $who"; restore_port80; return 1
+  fi
+  return 0
 }
-restore_port80(){ [ -n "$STOPPED" ] && systemctl start "$STOPPED" 2>/dev/null; STOPPED=""; }
+restore_port80(){
+  [ -n "$STOPPED" ] && systemctl start "$STOPPED" 2>/dev/null; STOPPED=""
+  if [ "$XUI_STOPPED" -eq 1 ]; then
+    systemctl start x-ui 2>/dev/null || rc-service x-ui start 2>/dev/null
+    log "x-ui panel started again"
+  fi
+}
 open_fw(){
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow 80/tcp >/dev/null 2>&1 && ok "ufw: port 80 opened"
@@ -146,16 +170,19 @@ cert_has_ip(){
 
 issue_cert(){
   free_port80 || return 1
+  local rc=0
   "$ACME" --issue -d "$C_IP" --standalone --httpport 80 --server letsencrypt \
-          "$PF" shortlived --days 30 --keylength 2048 --force >>"$LOG" 2>&1
-  local rc=$?
-  restore_port80
-  [ $rc -eq 0 ] || { log "issue failed rc=$rc"; return 1; }
-  mkdir -p "$CERT_DIR"
-  "$ACME" --install-cert -d "$C_IP" \
-          --key-file "$CERT_DIR/privkey.pem" --fullchain-file "$CERT_DIR/fullchain.pem" >>"$LOG" 2>&1 || return 1
-  chmod 600 "$CERT_DIR/privkey.pem"; chmod 644 "$CERT_DIR/fullchain.pem"
-  cert_has_ip
+          "$PF" shortlived --days 30 --keylength 2048 --force >>"$LOG" 2>&1 || rc=1
+  if [ $rc -eq 0 ]; then
+    mkdir -p "$CERT_DIR"
+    "$ACME" --install-cert -d "$C_IP" \
+            --key-file "$CERT_DIR/privkey.pem" --fullchain-file "$CERT_DIR/fullchain.pem" >>"$LOG" 2>&1 || rc=1
+    chmod 600 "$CERT_DIR/privkey.pem" 2>/dev/null; chmod 644 "$CERT_DIR/fullchain.pem" 2>/dev/null
+  else
+    log "issue failed"
+  fi
+  [ "${HOLD_XUI:-0}" -eq 1 ] || restore_port80
+  [ $rc -eq 0 ] && cert_has_ip
 }
 
 set_panel_cert(){
@@ -192,7 +219,7 @@ renew_now(){
   log "renew start ($reason) ip=$C_IP"
   ensure_acme >/dev/null 2>&1 || { log "acme.sh not ready"; tg "❌ SSL $C_IP: acme.sh error"; return 1; }
   if issue_cert; then
-    restart_xui
+    [ "$XUI_STOPPED" -eq 1 ] || restart_xui
     local d; d=$(TZ="$C_TZ" date -d "@$(( $(date +%s) + $(secs_left) ))" '+%F %H:%M')
     log "renew OK, expires $d"
     tg "✅ SSL panel $C_IP renewed. Valid until $d"
@@ -250,8 +277,8 @@ do_auto(){
   left=$(secs_left)
   hour=$(TZ="$C_TZ" date +%H); hour=$((10#$hour))
   if [ "$left" -lt 0 ] || ! cert_has_ip; then reason="missing/expired"
-  elif [ "$left" -lt 129600 ]; then reason="urgent <36h"
-  elif [ "$left" -lt 345600 ] && [ "$hour" -eq "$C_RENEW_HOUR" ]; then reason="scheduled"
+  elif [ "$left" -lt "$URGENT_BEFORE" ]; then reason="urgent <36h"
+  elif [ "$left" -lt "$RENEW_BEFORE" ] && [ "$hour" -eq "$C_RENEW_HOUR" ]; then reason="scheduled <2d"
   fi
   [ -z "$reason" ] && exit 0
   renew_now "$reason"
@@ -287,8 +314,11 @@ do_install(){
 
   open_fw
   ensure_acme || exit 1
-  echo "Requesting certificate from Let's Encrypt (port 80 must be reachable) ..."
+  echo "Requesting certificate from Let's Encrypt ..."
+  [ -n "$(port80_owner)" ] && warn "Port 80 is used by $(port80_owner): the panel will be stopped for a few seconds."
+  HOLD_XUI=1
   if ! issue_cert; then
+    restore_port80
     err "Certificate request failed. Last log lines:"
     tail -n 15 "$LOG" | sed 's/^/    /'
     echo
@@ -298,9 +328,10 @@ do_install(){
   fi
   ok "Certificate issued: expires $(TZ="$C_TZ" date -d "@$(( $(date +%s) + $(secs_left) ))" '+%F %H:%M')"
   set_panel_cert
+  local was=$XUI_STOPPED; restore_port80; [ "$was" -eq 1 ] || restart_xui
+  HOLD_XUI=0
   install_self
   install_timer
-  restart_xui
   log "installed for $C_IP"
   tg "✅ SSL for panel $C_IP is active, auto renew is on."
 
@@ -311,8 +342,9 @@ do_install(){
   fi
   echo
   echo -e "${G}Panel address:${N} https://${C_IP}:${port:-PORT}${path:-/}"
-  echo "Renews automatically every ~3 days at ${C_RENEW_HOUR}:00 ($C_TZ),"
-  echo "x-ui restarts for ~2 seconds then. Retries every hour if it fails."
+  echo "Renews automatically every ~5 days (when < 2 days left) at ${C_RENEW_HOUR}:00 ($C_TZ)."
+  echo "If port 80 is used by your configs, the panel stops for ~15-30 seconds, then starts again."
+  echo "If it fails, it retries every hour once < 36 hours are left."
   echo "Status: xui-ipssl status"
 }
 
@@ -329,7 +361,8 @@ do_status(){
     cert_has_ip && echo -e "Matches IP    : ${G}yes${N}" || echo -e "Matches IP    : ${R}no${N}"
     echo "Issuer        : $(openssl x509 -issuer -noout -in "$CERT_DIR/fullchain.pem" 2>/dev/null | sed 's/^issuer= *//')"
   fi
-  echo "Renew window  : < 4 days left, at ${C_RENEW_HOUR}:00 $C_TZ (urgent < 36h: any hour)"
+  echo "Renew window  : < 2 days left, at ${C_RENEW_HOUR}:00 $C_TZ (retry hourly if < 36h)"
+  echo "Port 80 now   : $(port80_owner || true)"
   if command -v systemctl >/dev/null && systemctl is-enabled xui-ipssl.timer >/dev/null 2>&1; then
     echo "Timer         : $(systemctl is-active xui-ipssl.timer)"
   elif [ -f /etc/cron.d/xui-ipssl ]; then echo "Timer         : cron"
