@@ -71,13 +71,17 @@ valid_ip(){
   return 0
 }
 detect_ip(){
-  local u x
+  # 1) primary public IPv4 on the default-route interface (correct even with extra SNAT IPs)
+  local ifc u x
+  ifc=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  for x in $(ip -4 -o addr show ${ifc:+dev "$ifc"} scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1); do
+    valid_ip "$x" && { echo "$x"; return 0; }
+  done
+  # 2) NAT servers: ask the internet
   for u in https://api.ipify.org https://ipv4.icanhazip.com https://checkip.amazonaws.com https://ifconfig.me/ip; do
     x=$(curl -4 -s -m 6 "$u" 2>/dev/null | tr -d '[:space:]')
     valid_ip "$x" && { echo "$x"; return 0; }
   done
-  x=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
-  valid_ip "$x" && echo "$x"
 }
 
 # ---------------- deps / acme.sh ----------------
@@ -231,6 +235,27 @@ renew_now(){
   fi
 }
 
+# ---------------- old setups ----------------
+cleanup_old(){
+  local d n=0
+  for d in "/root/.acme.sh/${C_IP}" "/root/.acme.sh/${C_IP}_ecc"; do
+    [ -d "$d" ] || continue
+    if [ "${d%_ecc}" != "$d" ]; then "$ACME" --remove -d "$C_IP" --ecc >>"$LOG" 2>&1
+    else "$ACME" --remove -d "$C_IP" >>"$LOG" 2>&1; fi
+    rm -rf "$d"; n=$((n+1))
+  done
+  # other cron lines that renew certs or restart x-ui (keep acme.sh's own --cron line)
+  if crontab -l >/dev/null 2>&1; then
+    local before after
+    before=$(crontab -l 2>/dev/null | wc -l)
+    crontab -l 2>/dev/null | grep -vE 'x-ui.*(cert|ssl)|(cert|ssl).*x-ui|acme\.sh --(renew|issue)' | crontab -
+    after=$(crontab -l 2>/dev/null | wc -l)
+    n=$((n + before - after))
+  fi
+  if [ $n -gt 0 ]; then ok "Removed $n old SSL setup(s) for $C_IP"; log "cleanup removed $n old entries"
+  else ok "No old SSL setup found for $C_IP"; fi
+}
+
 # ---------------- timer ----------------
 install_self(){
   if [ -f "$0" ] && [ "$0" != "$SELF" ]; then cp -f "$0" "$SELF"
@@ -292,6 +317,8 @@ do_install(){
   if [ -n "$ENV_IP" ] && valid_ip "$ENV_IP"; then C_IP="$ENV_IP"
   else
     [ -n "$C_IP" ] && det="$C_IP"
+    local all; all=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')
+    [ -n "$all" ] && echo "IPs on this server: $all"
     if [ -t 0 ]; then read -rp "Server public IPv4 [${det}]: " x; C_IP="${x:-$det}"; else C_IP="$det"; fi
   fi
   valid_ip "$C_IP" || { err "Invalid public IP: '$C_IP'"; exit 1; }
@@ -314,6 +341,7 @@ do_install(){
 
   open_fw
   ensure_acme || exit 1
+  cleanup_old
   echo "Requesting certificate from Let's Encrypt ..."
   [ -n "$(port80_owner)" ] && warn "Port 80 is used by $(port80_owner): the panel will be stopped for a few seconds."
   HOLD_XUI=1
