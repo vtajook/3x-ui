@@ -4,7 +4,7 @@
 #  (shortlived profile, ~6.6 days) with its own renewal timer.
 #  github.com/vtajook/3x-ui
 #
-#  install | status | renew | uninstall | auto   (no argument = menu)
+#  install | status | renew | clean | uninstall | auto   (no argument = menu)
 #  Optional env for non-interactive install:
 #    IP=1.2.3.4 RENEW_HOUR=4 TG_TOKEN=... TG_CHAT=... EMAIL=...
 # =================================================================
@@ -21,6 +21,8 @@ SELF=/usr/local/bin/xui-ipssl
 XUI_BIN=/usr/local/x-ui/x-ui
 DB=/etc/x-ui/x-ui.db
 RAW_URL=https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.sh
+SYSD_DIR=/etc/systemd/system
+CRON_DIRS="/etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly"
 PF=""; STOPPED=""; XUI_STOPPED=0
 # renew when less than this many seconds are left
 RENEW_BEFORE=172800   # 2 days (scheduled, at RENEW_HOUR)
@@ -236,24 +238,105 @@ renew_now(){
 }
 
 # ---------------- old setups ----------------
+# does this text look like an SSL-renew job for this panel/IP (and is not ours)?
+is_old_ssl(){
+  local t="$1"
+  printf '%s' "$t" | grep -q 'xui-ipssl' && return 1
+  printf '%s' "$t" | grep -qiE 'acme\.sh[^|;&]*--(renew|issue)' && return 0
+  printf '%s' "$t" | grep -qiE 'acme|certbot|cert|ssl' && \
+  printf '%s' "$t" | grep -qF -e "$C_IP" -e 'x-ui' && return 0
+  return 1
+}
+# text script files referenced by a unit/cron line (binaries are ignored)
+ref_scripts(){
+  local f
+  for f in $(printf '%s' "$1" | grep -oE '(/root|/usr/local/bin|/opt|/usr/local/sbin)/[^ ;&|"]+'); do
+    [ -f "$f" ] || continue
+    case "$f" in */.acme.sh/*|"$SELF"|*/x-ui/*) continue;; esac
+    LC_ALL=C grep -qI '' "$f" 2>/dev/null && echo "$f"
+  done
+}
+# the text plus the contents of the scripts it calls
+expand_text(){
+  local f
+  printf '%s\n' "$1"
+  for f in $(ref_scripts "$1"); do head -c 20000 "$f" 2>/dev/null; echo; done
+}
+# delete referenced scripts that are SSL scripts themselves
+rm_ref_script(){
+  local f
+  for f in $(ref_scripts "$1"); do
+    if is_old_ssl "$(head -c 20000 "$f" 2>/dev/null)"; then
+      rm -f "$f" && echo "    - script: $f" && log "cleanup: removed script $f"
+    fi
+  done
+}
+
 cleanup_old(){
-  local d n=0
+  local d f n=0 txt base
+  REMOVED_UNITS=""
+  echo "Looking for old SSL setups for $C_IP ..."
+  # 1) acme.sh entries for this IP (3x-ui menu / manual)
   for d in "/root/.acme.sh/${C_IP}" "/root/.acme.sh/${C_IP}_ecc"; do
     [ -d "$d" ] || continue
     if [ "${d%_ecc}" != "$d" ]; then "$ACME" --remove -d "$C_IP" --ecc >>"$LOG" 2>&1
     else "$ACME" --remove -d "$C_IP" >>"$LOG" 2>&1; fi
-    rm -rf "$d"; n=$((n+1))
+    rm -rf "$d"; n=$((n+1)); echo "    - acme.sh entry: $(basename "$d")"
   done
-  # other cron lines that renew certs or restart x-ui (keep acme.sh's own --cron line)
+  # 2) systemd services/timers
+  for f in "$SYSD_DIR"/*.service "$SYSD_DIR"/*.timer; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    base=$(basename "$f")
+    case "$base" in xui-ipssl.*|xui-net-tune.*|xui-zram.*|x-ui.service) continue;; esac
+    txt=$(cat "$f")
+    is_old_ssl "$(expand_text "$txt")" || continue
+    rm_ref_script "$txt"
+    systemctl disable --now "$base" >/dev/null 2>&1
+    rm -f "$f"; n=$((n+1)); echo "    - systemd: $base"; log "cleanup: removed unit $base"
+    REMOVED_UNITS="$REMOVED_UNITS $base"
+  done
+  # timers that start a service removed above
+  for f in "$SYSD_DIR"/*.timer; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    base=$(basename "$f" .timer)
+    [ "$base" = "xui-ipssl" ] && continue
+    local svc; svc=$(sed -n 's/^Unit=[[:space:]]*//p' "$f" | head -1); svc="${svc:-$base.service}"
+    case " $REMOVED_UNITS " in *" $svc "*)
+      systemctl disable --now "$base.timer" >/dev/null 2>&1; rm -f "$f"; n=$((n+1)); echo "    - systemd: $base.timer";;
+    esac
+  done
+  systemctl daemon-reload 2>/dev/null
+  # 3) cron files
+  for d in $CRON_DIRS; do
+    for f in "$d"/*; do
+      [ -f "$f" ] || continue
+      case "$(basename "$f")" in xui-ipssl|xui-log-clean|e2scrub_all|popularity-contest|logrotate|man-db|dpkg|apt-compat|sysstat|.placeholder) continue;; esac
+      txt=$(cat "$f")
+      is_old_ssl "$(expand_text "$txt")" || continue
+      rm_ref_script "$txt"
+      rm -f "$f"; n=$((n+1)); echo "    - cron file: $f"; log "cleanup: removed $f"
+    done
+  done
+  # 4) root crontab lines (acme.sh's own --cron line is kept)
   if crontab -l >/dev/null 2>&1; then
-    local before after
-    before=$(crontab -l 2>/dev/null | wc -l)
-    crontab -l 2>/dev/null | grep -vE 'x-ui.*(cert|ssl)|(cert|ssl).*x-ui|acme\.sh --(renew|issue)' | crontab -
-    after=$(crontab -l 2>/dev/null | wc -l)
-    n=$((n + before - after))
+    local keep="" line removed=0
+    while IFS= read -r line; do
+      if [ -n "$line" ] && [ "${line#\#}" = "$line" ] && is_old_ssl "$(expand_text "$line")"; then
+        rm_ref_script "$line"; removed=$((removed+1)); echo "    - crontab: $line"
+      else keep="${keep}${line}"$'\n'; fi
+    done < <(crontab -l 2>/dev/null)
+    if [ $removed -gt 0 ]; then printf '%s' "$keep" | crontab -; n=$((n+removed)); fi
   fi
-  if [ $n -gt 0 ]; then ok "Removed $n old SSL setup(s) for $C_IP"; log "cleanup removed $n old entries"
-  else ok "No old SSL setup found for $C_IP"; fi
+  if [ $n -gt 0 ]; then ok "Removed $n old SSL item(s)"; log "cleanup removed $n items"
+  else ok "No old SSL setup found"; fi
+}
+
+do_clean(){
+  load_conf
+  [ -n "$C_IP" ] || C_IP=$(detect_ip)
+  valid_ip "$C_IP" || { err "Could not detect the server IP"; exit 1; }
+  [ -x "$ACME" ] || ACME=true
+  cleanup_old
 }
 
 # ---------------- timer ----------------
@@ -429,13 +512,14 @@ menu(){
   echo "  1) Install / reinstall"
   echo "  2) Status"
   echo "  3) Renew now"
-  echo "  4) Uninstall"
+  echo "  4) Remove old SSL scripts only"
+  echo "  5) Uninstall"
   echo "  0) Exit"
   read -rp "  Choose: " c
-  case "$c" in 1) do_install;; 2) do_status;; 3) do_renew;; 4) do_uninstall;; *) exit 0;; esac
+  case "$c" in 1) do_install;; 2) do_status;; 3) do_renew;; 4) do_clean;; 5) do_uninstall;; *) exit 0;; esac
 }
 
 case "${1:-}" in
   install) do_install;; status) do_status;; renew) do_renew;;
-  uninstall|remove) do_uninstall;; auto) do_auto;; *) menu;;
+  uninstall|remove) do_uninstall;; clean) do_clean;; auto) do_auto;; *) menu;;
 esac

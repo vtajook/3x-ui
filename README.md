@@ -60,7 +60,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-optimiz
 bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.sh)
 ```
 
-گزینه‌ی ۱ رو بزنید. IP خودش پیدا می‌شه؛ اگه بخواید می‌تونید توکن ربات تلگرام بدید تا موقع تمدید یا خطا پیام بده.
+گزینه‌ی ۱ رو بزنید. اول هر اسکریپت SSL قبلی که برای همین IP نصب شده باشه (منوی 3x-ui، acme.sh، certbot، سرویس systemd یا cron) پیدا و پاک می‌شه و لیستش نشون داده می‌شه. IP خودش از کارت شبکه پیدا می‌شه؛ اگه بخواید می‌تونید توکن ربات تلگرام بدید تا موقع تمدید یا خطا پیام بده.
 
 ## چطور تمدید می‌کنه
 
@@ -76,6 +76,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.s
 |---|---|
 | وضعیت | `xui-ipssl status` |
 | تمدید فوری | `xui-ipssl renew` |
+| فقط پاک کردن اسکریپت‌های SSL قبلی | `xui-ipssl clean` |
 | حذف و برگشت پنل به HTTP | `xui-ipssl uninstall` |
 
 ## پیش‌نیازها
