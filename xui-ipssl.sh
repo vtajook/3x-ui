@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# =================================================================
+#  3x-ui IP SSL  —  auto Let's Encrypt certificate for the panel IP
+#  (shortlived profile, ~6.6 days) with its own renewal timer.
+#  github.com/vtajook/3x-ui
+#
+#  install | status | renew | uninstall | auto   (no argument = menu)
+#  Optional env for non-interactive install:
+#    IP=1.2.3.4 RENEW_HOUR=4 TG_TOKEN=... TG_CHAT=... EMAIL=...
+# =================================================================
+set -u
+G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; C='\033[0;36m'; N='\033[0m'
+ok(){ echo -e "${G}[OK]${N} $*"; }; warn(){ echo -e "${Y}[!]${N} $*"; }; err(){ echo -e "${R}[X]${N} $*"; }
+[ "$(id -u)" -eq 0 ] || { err "Run as root"; exit 1; }
+
+CONF=/etc/xui-ipssl.conf
+CERT_DIR=/root/cert/ip
+ACME=/root/.acme.sh/acme.sh
+LOG=/var/log/xui-ipssl.log
+SELF=/usr/local/bin/xui-ipssl
+XUI_BIN=/usr/local/x-ui/x-ui
+DB=/etc/x-ui/x-ui.db
+RAW_URL=https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.sh
+PF=""; STOPPED=""
+# capture env overrides before the config file is sourced
+ENV_IP="${IP:-}"; ENV_RENEW_HOUR="${RENEW_HOUR:-}"; ENV_EMAIL="${EMAIL:-}"
+ENV_TG_TOKEN="${TG_TOKEN:-}"; ENV_TG_CHAT="${TG_CHAT:-}"
+
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+# ---------------- config ----------------
+load_conf(){
+  C_IP=""; C_RENEW_HOUR=4; C_TZ="Asia/Tehran"; C_EMAIL=""; C_TG_TOKEN=""; C_TG_CHAT=""
+  if [ -f "$CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$CONF"
+    C_IP="${IP:-}"; C_RENEW_HOUR="${RENEW_HOUR:-4}"; C_TZ="${LOCAL_TZ:-Asia/Tehran}"
+    C_EMAIL="${EMAIL:-}"; C_TG_TOKEN="${TG_TOKEN:-}"; C_TG_CHAT="${TG_CHAT:-}"
+  fi
+}
+save_conf(){
+  umask 077
+  cat > "$CONF" <<EOF
+IP="$C_IP"
+RENEW_HOUR=$C_RENEW_HOUR
+LOCAL_TZ="$C_TZ"
+EMAIL="$C_EMAIL"
+TG_TOKEN="$C_TG_TOKEN"
+TG_CHAT="$C_TG_CHAT"
+EOF
+}
+
+tg(){
+  [ -n "$C_TG_TOKEN" ] && [ -n "$C_TG_CHAT" ] || return 0
+  curl -s -m 10 -X POST "https://api.telegram.org/bot${C_TG_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${C_TG_CHAT}" --data-urlencode "text=$1" >/dev/null 2>&1
+}
+
+# ---------------- IP ----------------
+valid_ip(){
+  [[ "${1:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local a b c d o; IFS=. read -r a b c d <<<"$1"
+  for o in $a $b $c $d; do [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$o" -le 255 ] || return 1; done
+  case "$1" in
+    0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 1;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1;;
+  esac
+  return 0
+}
+detect_ip(){
+  local u x
+  for u in https://api.ipify.org https://ipv4.icanhazip.com https://checkip.amazonaws.com https://ifconfig.me/ip; do
+    x=$(curl -4 -s -m 6 "$u" 2>/dev/null | tr -d '[:space:]')
+    valid_ip "$x" && { echo "$x"; return 0; }
+  done
+  x=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  valid_ip "$x" && echo "$x"
+}
+
+# ---------------- deps / acme.sh ----------------
+install_deps(){
+  local miss=0 c
+  for c in curl socat openssl crontab; do command -v "$c" >/dev/null 2>&1 || miss=1; done
+  [ $miss -eq 0 ] && return 0
+  echo "Installing curl socat openssl cron ..."
+  if command -v apt-get >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl socat openssl cron >/dev/null 2>&1
+  elif command -v dnf >/dev/null; then dnf install -y -q curl socat openssl cronie >/dev/null 2>&1
+  elif command -v yum >/dev/null; then yum install -y -q curl socat openssl cronie >/dev/null 2>&1
+  elif command -v apk >/dev/null; then apk add -q curl socat openssl dcron >/dev/null 2>&1
+  fi
+  command -v socat >/dev/null || { err "socat could not be installed"; return 1; }
+}
+
+ensure_acme(){
+  if [ ! -x "$ACME" ]; then
+    echo "Installing acme.sh ..."
+    curl -fsSL https://get.acme.sh | sh -s ${C_EMAIL:+email=$C_EMAIL} >>"$LOG" 2>&1
+    [ -x "$ACME" ] || { err "acme.sh install failed (see $LOG)"; return 1; }
+  fi
+  "$ACME" --upgrade >>"$LOG" 2>&1
+  "$ACME" --set-default-ca --server letsencrypt >>"$LOG" 2>&1
+  if "$ACME" --help 2>&1 | grep -q -- '--cert-profile'; then PF="--cert-profile"
+  elif "$ACME" --help 2>&1 | grep -q -- '--certificate-profile'; then PF="--certificate-profile"
+  else err "acme.sh is too old (no profile support)"; return 1; fi
+  return 0
+}
+
+# ---------------- port 80 / firewall ----------------
+free_port80(){
+  STOPPED=""
+  local who
+  who=$(ss -Hltnp 'sport = :80' 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2)
+  [ -z "$who" ] && return 0
+  case "$who" in
+    nginx|apache2|httpd|caddy|lighttpd|haproxy)
+      systemctl stop "$who" 2>/dev/null && STOPPED="$who" && log "stopped $who for HTTP challenge";;
+    *)
+      err "Port 80 is used by '$who'. Let's Encrypt needs port 80 free for ~10 seconds."
+      [ "${who#xray}" != "$who" ] && warn "An Xray inbound is on port 80. Move it to another port first."
+      log "port 80 busy by $who"; return 1;;
+  esac
+}
+restore_port80(){ [ -n "$STOPPED" ] && systemctl start "$STOPPED" 2>/dev/null; STOPPED=""; }
+open_fw(){
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null 2>&1 && ok "ufw: port 80 opened"
+  fi
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port=80/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 && ok "firewalld: port 80 opened"
+  fi
+}
+
+# ---------------- certificate ----------------
+secs_left(){
+  [ -f "$CERT_DIR/fullchain.pem" ] || { echo -1; return; }
+  local end; end=$(openssl x509 -enddate -noout -in "$CERT_DIR/fullchain.pem" 2>/dev/null | cut -d= -f2)
+  [ -z "$end" ] && { echo -1; return; }
+  echo $(( $(date -d "$end" +%s) - $(date +%s) ))
+}
+cert_has_ip(){
+  [ -f "$CERT_DIR/fullchain.pem" ] && \
+  openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -text 2>/dev/null | grep -Eq "IP Address:${C_IP//./\\.}(,|[[:space:]]*$)"
+}
+
+issue_cert(){
+  free_port80 || return 1
+  "$ACME" --issue -d "$C_IP" --standalone --httpport 80 --server letsencrypt \
+          "$PF" shortlived --days 30 --keylength 2048 --force >>"$LOG" 2>&1
+  local rc=$?
+  restore_port80
+  [ $rc -eq 0 ] || { log "issue failed rc=$rc"; return 1; }
+  mkdir -p "$CERT_DIR"
+  "$ACME" --install-cert -d "$C_IP" \
+          --key-file "$CERT_DIR/privkey.pem" --fullchain-file "$CERT_DIR/fullchain.pem" >>"$LOG" 2>&1 || return 1
+  chmod 600 "$CERT_DIR/privkey.pem"; chmod 644 "$CERT_DIR/fullchain.pem"
+  cert_has_ip
+}
+
+set_panel_cert(){
+  if [ -x "$XUI_BIN" ] && "$XUI_BIN" cert -webCert "$CERT_DIR/fullchain.pem" -webCertKey "$CERT_DIR/privkey.pem" >>"$LOG" 2>&1; then
+    ok "Panel certificate set"; return 0
+  fi
+  if [ -f "$DB" ] && command -v python3 >/dev/null; then
+    python3 - "$DB" "$CERT_DIR/fullchain.pem" "$CERT_DIR/privkey.pem" <<'PY' && { ok "Panel certificate set (db)"; return 0; }
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+for k, v in (("webCertFile", sys.argv[2]), ("webKeyFile", sys.argv[3])):
+    if c.execute("update settings set value=? where key=?", (v, k)).rowcount == 0:
+        c.execute("insert into settings(key,value) values(?,?)", (k, v))
+c.commit()
+PY
+  fi
+  err "Could not set the panel certificate automatically."
+  echo "    Panel > Settings > Certificate: $CERT_DIR/fullchain.pem  /  $CERT_DIR/privkey.pem"
+  return 1
+}
+reset_panel_cert(){
+  if [ -x "$XUI_BIN" ] && "$XUI_BIN" cert -reset >>"$LOG" 2>&1; then return 0; fi
+  [ -f "$DB" ] && command -v python3 >/dev/null && python3 - "$DB" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("update settings set value='' where key in ('webCertFile','webKeyFile')"); c.commit()
+PY
+}
+
+restart_xui(){ systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null || true; }
+
+renew_now(){
+  local reason="$1"
+  log "renew start ($reason) ip=$C_IP"
+  ensure_acme >/dev/null 2>&1 || { log "acme.sh not ready"; tg "❌ SSL $C_IP: acme.sh error"; return 1; }
+  if issue_cert; then
+    restart_xui
+    local d; d=$(TZ="$C_TZ" date -d "@$(( $(date +%s) + $(secs_left) ))" '+%F %H:%M')
+    log "renew OK, expires $d"
+    tg "✅ SSL panel $C_IP renewed. Valid until $d"
+    return 0
+  else
+    log "renew FAILED"
+    tg "❌ SSL panel $C_IP renew FAILED ($reason). Hours left: $(( $(secs_left) / 3600 )). Will retry every hour."
+    return 1
+  fi
+}
+
+# ---------------- timer ----------------
+install_self(){
+  if [ -f "$0" ] && [ "$0" != "$SELF" ]; then cp -f "$0" "$SELF"
+  elif [ "$0" != "$SELF" ]; then curl -fsSL "$RAW_URL" -o "$SELF"; fi
+  chmod +x "$SELF"
+}
+install_timer(){
+  if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    cat > /etc/systemd/system/xui-ipssl.service <<EOF
+[Unit]
+Description=3x-ui IP SSL auto renew
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=$SELF auto
+EOF
+    cat > /etc/systemd/system/xui-ipssl.timer <<'EOF'
+[Unit]
+Description=3x-ui IP SSL check (hourly)
+[Timer]
+OnBootSec=3min
+OnCalendar=*-*-* *:07:00
+RandomizedDelaySec=180
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now xui-ipssl.timer >/dev/null 2>&1 && ok "Hourly check timer enabled"
+  else
+    echo "7 * * * * root $SELF auto >/dev/null 2>&1" > /etc/cron.d/xui-ipssl
+    ok "Hourly cron job added"
+  fi
+}
+
+# ================= actions =================
+do_auto(){
+  load_conf
+  [ -n "$C_IP" ] || exit 0
+  # keep log small
+  [ -f "$LOG" ] && [ "$(stat -c%s "$LOG")" -gt 1048576 ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  local left hour reason=""
+  left=$(secs_left)
+  hour=$(TZ="$C_TZ" date +%H); hour=$((10#$hour))
+  if [ "$left" -lt 0 ] || ! cert_has_ip; then reason="missing/expired"
+  elif [ "$left" -lt 129600 ]; then reason="urgent <36h"
+  elif [ "$left" -lt 345600 ] && [ "$hour" -eq "$C_RENEW_HOUR" ]; then reason="scheduled"
+  fi
+  [ -z "$reason" ] && exit 0
+  renew_now "$reason"
+}
+
+do_install(){
+  load_conf
+  echo -e "${C}== 3x-ui IP SSL install ==${N}"
+  install_deps || exit 1
+  local det; det=$(detect_ip)
+  if [ -n "$ENV_IP" ] && valid_ip "$ENV_IP"; then C_IP="$ENV_IP"
+  else
+    [ -n "$C_IP" ] && det="$C_IP"
+    if [ -t 0 ]; then read -rp "Server public IPv4 [${det}]: " x; C_IP="${x:-$det}"; else C_IP="$det"; fi
+  fi
+  valid_ip "$C_IP" || { err "Invalid public IP: '$C_IP'"; exit 1; }
+  [ -n "$ENV_RENEW_HOUR" ] && C_RENEW_HOUR="$ENV_RENEW_HOUR"
+  [[ "$C_RENEW_HOUR" =~ ^([0-9]|1[0-9]|2[0-3])$ ]] || C_RENEW_HOUR=4
+  [ -n "$ENV_EMAIL" ] && C_EMAIL="$ENV_EMAIL"
+  [ -n "$ENV_TG_TOKEN" ] && C_TG_TOKEN="$ENV_TG_TOKEN"
+  [ -n "$ENV_TG_CHAT" ] && C_TG_CHAT="$ENV_TG_CHAT"
+  if [ -t 0 ] && [ -z "$ENV_TG_TOKEN" ]; then
+    read -rp "Telegram bot token for alerts (Enter = skip): " x
+    if [ -n "$x" ]; then
+      C_TG_TOKEN="$x"; read -rp "Telegram chat id: " C_TG_CHAT
+    fi
+  fi
+  [[ -z "$C_TG_TOKEN" || "$C_TG_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { warn "Bad bot token, alerts disabled"; C_TG_TOKEN=""; C_TG_CHAT=""; }
+  [[ -z "$C_TG_CHAT" || "$C_TG_CHAT" =~ ^-?[0-9]+$ ]] || { warn "Bad chat id, alerts disabled"; C_TG_TOKEN=""; C_TG_CHAT=""; }
+  [[ -z "$C_EMAIL" || "$C_EMAIL" =~ ^[^[:space:]\"@]+@[^[:space:]\"@]+\.[^[:space:]\"@]+$ ]] || C_EMAIL=""
+  save_conf
+  ok "IP: $C_IP | renew hour: ${C_RENEW_HOUR}:00 ($C_TZ)"
+
+  open_fw
+  ensure_acme || exit 1
+  echo "Requesting certificate from Let's Encrypt (port 80 must be reachable) ..."
+  if ! issue_cert; then
+    err "Certificate request failed. Last log lines:"
+    tail -n 15 "$LOG" | sed 's/^/    /'
+    echo
+    warn "Check: port 80 open in the provider firewall, nothing else on port 80,"
+    warn "and the server reachable from outside Iran (Let's Encrypt checks from abroad)."
+    exit 1
+  fi
+  ok "Certificate issued: expires $(TZ="$C_TZ" date -d "@$(( $(date +%s) + $(secs_left) ))" '+%F %H:%M')"
+  set_panel_cert
+  install_self
+  install_timer
+  restart_xui
+  log "installed for $C_IP"
+  tg "✅ SSL for panel $C_IP is active, auto renew is on."
+
+  local port path
+  if [ -x "$XUI_BIN" ]; then
+    port=$("$XUI_BIN" setting -show true 2>/dev/null | awk -F': *' 'tolower($1) ~ /^port$/{print $2; exit}')
+    path=$("$XUI_BIN" setting -show true 2>/dev/null | awk -F': *' 'tolower($1) ~ /webbasepath/{print $2; exit}')
+  fi
+  echo
+  echo -e "${G}Panel address:${N} https://${C_IP}:${port:-PORT}${path:-/}"
+  echo "Renews automatically every ~3 days at ${C_RENEW_HOUR}:00 ($C_TZ),"
+  echo "x-ui restarts for ~2 seconds then. Retries every hour if it fails."
+  echo "Status: xui-ipssl status"
+}
+
+do_status(){
+  load_conf
+  echo -e "${C}======= IP SSL STATUS =======${N}"
+  if [ -z "$C_IP" ]; then echo "Not installed."; return; fi
+  echo "IP            : $C_IP"
+  local left; left=$(secs_left)
+  if [ "$left" -lt 0 ]; then echo -e "Certificate   : ${R}missing/expired${N}"
+  else
+    echo "Expires       : $(TZ="$C_TZ" date -d "@$(( $(date +%s) + left ))" '+%F %H:%M') ($C_TZ)"
+    echo "Time left     : $(( left / 86400 ))d $(( left % 86400 / 3600 ))h"
+    cert_has_ip && echo -e "Matches IP    : ${G}yes${N}" || echo -e "Matches IP    : ${R}no${N}"
+    echo "Issuer        : $(openssl x509 -issuer -noout -in "$CERT_DIR/fullchain.pem" 2>/dev/null | sed 's/^issuer= *//')"
+  fi
+  echo "Renew window  : < 4 days left, at ${C_RENEW_HOUR}:00 $C_TZ (urgent < 36h: any hour)"
+  if command -v systemctl >/dev/null && systemctl is-enabled xui-ipssl.timer >/dev/null 2>&1; then
+    echo "Timer         : $(systemctl is-active xui-ipssl.timer)"
+  elif [ -f /etc/cron.d/xui-ipssl ]; then echo "Timer         : cron"
+  else echo -e "Timer         : ${R}missing${N}"; fi
+  echo "Telegram      : $([ -n "$C_TG_TOKEN" ] && echo on || echo off)"
+  echo "--- last log ---"; tail -n 5 "$LOG" 2>/dev/null
+  echo -e "${C}=============================${N}"
+}
+
+do_renew(){
+  load_conf
+  [ -n "$C_IP" ] || { err "Not installed. Run install first."; exit 1; }
+  renew_now "manual" && ok "Renewed" || { err "Failed:"; tail -n 15 "$LOG" | sed 's/^/    /'; }
+}
+
+do_uninstall(){
+  load_conf
+  if [ -t 0 ]; then read -rp "Remove auto SSL and switch panel back to HTTP? [y/N]: " a; [[ "$a" =~ ^[Yy]$ ]] || exit 0; fi
+  systemctl disable --now xui-ipssl.timer >/dev/null 2>&1
+  rm -f /etc/systemd/system/xui-ipssl.service /etc/systemd/system/xui-ipssl.timer /etc/cron.d/xui-ipssl
+  systemctl daemon-reload 2>/dev/null
+  reset_panel_cert
+  [ -n "$C_IP" ] && [ -x "$ACME" ] && "$ACME" --remove -d "$C_IP" >/dev/null 2>&1
+  rm -rf "$CERT_DIR" "/root/.acme.sh/${C_IP}" "/root/.acme.sh/${C_IP}_ecc" 2>/dev/null
+  rm -f "$CONF" "$SELF"
+  restart_xui
+  ok "Removed. Panel is back on HTTP."
+}
+
+menu(){
+  echo -e "${C}"
+  echo "  ╔══════════════════════════════════════╗"
+  echo "  ║   3x-ui  IP SSL  (auto renew)        ║"
+  echo "  ║   github.com/vtajook/3x-ui           ║"
+  echo -e "  ╚══════════════════════════════════════╝${N}"
+  echo "  1) Install / reinstall"
+  echo "  2) Status"
+  echo "  3) Renew now"
+  echo "  4) Uninstall"
+  echo "  0) Exit"
+  read -rp "  Choose: " c
+  case "$c" in 1) do_install;; 2) do_status;; 3) do_renew;; 4) do_uninstall;; *) exit 0;; esac
+}
+
+case "${1:-}" in
+  install) do_install;; status) do_status;; renew) do_renew;;
+  uninstall|remove) do_uninstall;; auto) do_auto;; *) menu;;
+esac

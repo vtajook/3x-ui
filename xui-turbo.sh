@@ -374,7 +374,7 @@ menu(){
   echo "  ╔══════════════════════════════════════╗"
   echo "  ║     3x-ui TURBO Optimizer  v2        ║"
   echo "  ║     github.com/vtajook/3x-ui         ║"
-  echo "  ╚══════════════════════════════════════╝${N}"
+  echo -e "  ╚══════════════════════════════════════╝${N}"
   [ "$CT_VIRT" -eq 1 ] && warn "Container ($VIRT): kernel/NIC/zram steps will be skipped"
   echo "  1) Install / re-apply optimizer"
   echo "  2) Server status"
