@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
 # =================================================================
-#  3x-ui TURBO Optimizer  (RAM / CPU / Disk / Speed)
-#  - Xray per-connection buffer cut (512KB -> 64KB on x86_64)
-#  - Smart access-log off (kept if any client uses IP limit)
-#  - x-ui SQLite WAL mode (far fewer disk writes)
-#  - Go GC tuning for xray + x-ui (GOMEMLIMIT/GOGC)
-#  - zram compressed RAM swap
-#  - RPS/RFS multi-core packet steering, NIC offloads, fq, BBR
-#  - Kill useless background services, noatime, RAM journald
-#  Idempotent. Backups in /root/xui-turbo-backup-*
+#  3x-ui TURBO Optimizer v2  —  github.com/vtajook/3x-ui
+#  install | status | uninstall   (no argument = menu)
 # =================================================================
 set -u
-G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; N='\033[0m'
+G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; C='\033[0;36m'; N='\033[0m'
 ok(){ echo -e "${G}[OK]${N} $*"; }; warn(){ echo -e "${Y}[!]${N} $*"; }
 [ "$(id -u)" -eq 0 ] || { echo -e "${R}Run as root${N}"; exit 1; }
 
-TS=$(date +%Y%m%d-%H%M%S); BK=/root/xui-turbo-backup-$TS; mkdir -p "$BK"
+VIRT=$(systemd-detect-virt 2>/dev/null || echo none)
+case "$VIRT" in openvz|lxc|lxc-libvirt|docker|podman|systemd-nspawn) CT_VIRT=1;; *) CT_VIRT=0;; esac
+
+do_install(){
+TS=$(date +%Y%m%d-%H%M%S); BK=/root/xui-turbo-backup-$TS; mkdir -p "$BK" /etc/xui-turbo
+echo "$BK" > /etc/xui-turbo/backup_dir; : > /etc/xui-turbo/disabled_services
+cp -a /etc/sysctl.d "$BK/sysctl.d" 2>/dev/null
 cp -a /etc/sysctl.conf /etc/fstab /etc/security/limits.conf "$BK/" 2>/dev/null
 RAM_MB=$(awk '/MemTotal/{printf "%d",$2/1024}' /proc/meminfo)
 CPUS=$(nproc 2>/dev/null || echo 1)
@@ -77,18 +76,17 @@ Environment=XRAY_LOCATION_ASSET=/usr/local/x-ui/bin
 LimitNOFILE=1048576
 LimitNPROC=infinity
 TasksMax=infinity
-Nice=-10
-IOSchedulingClass=best-effort
-IOSchedulingPriority=0
-CPUSchedulingPolicy=other
 Restart=always
 RestartSec=3
 EOF
+if [ "$CT_VIRT" -eq 0 ]; then
+  printf 'Nice=-10\nIOSchedulingClass=best-effort\nIOSchedulingPriority=0\n' >> /etc/systemd/system/x-ui.service.d/override.conf
+fi
 ok "Go GC: GOMEMLIMIT=$MEMLIM GOGC=150 (less CPU, capped RAM)"
 
 # ================= 3) zram (compressed RAM) =================
 ZRAM=0
-if modprobe zram 2>/dev/null && command -v zramctl >/dev/null; then
+if [ "$CT_VIRT" -eq 0 ] && modprobe zram 2>/dev/null && command -v zramctl >/dev/null; then
   ALG=zstd; grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null || ALG=lz4
   cat > /usr/local/bin/xui-zram.sh <<EOF
 #!/bin/sh
@@ -144,7 +142,6 @@ net.ipv4.tcp_rmem = 4096 87380 $BUF
 net.ipv4.tcp_wmem = 4096 65536 $BUF
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
-net.ipv4.tcp_mem = 786432 1048576 $(( RAM_MB * 64 ))
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
 net.core.netdev_budget = 600
@@ -250,7 +247,7 @@ ExecStart=/usr/local/bin/xui-net-tune.sh
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload; systemctl enable --now xui-net-tune >/dev/null 2>&1
+systemctl daemon-reload; [ "$CT_VIRT" -eq 0 ] && systemctl enable --now xui-net-tune >/dev/null 2>&1
 ok "RPS/RFS on $CPUS cores, NIC offload/rings, CPU governor, I/O scheduler"
 
 # ================= 6) Kill background hogs =================
@@ -260,7 +257,9 @@ for s in snapd.service snapd.socket snapd.seeded.service unattended-upgrades.ser
          fwupd.service fwupd-refresh.timer packagekit.service udisks2.service \
          bluetooth.service cups.service avahi-daemon.service avahi-daemon.socket \
          e2scrub_reap.service lxd-agent.service; do
-  systemctl list-unit-files "$s" >/dev/null 2>&1 && systemctl disable --now "$s" >/dev/null 2>&1
+  if systemctl is-enabled "$s" >/dev/null 2>&1 || systemctl is-active "$s" >/dev/null 2>&1; then
+    systemctl disable --now "$s" >/dev/null 2>&1 && echo "$s" >> /etc/xui-turbo/disabled_services
+  fi
 done
 systemctl mask snapd.service >/dev/null 2>&1
 ok "Useless background services disabled (snapd, auto-upgrade, apport, ...)"
@@ -306,4 +305,85 @@ XP=$(pgrep -f xray-linux | head -1); [ -n "$XP" ] && ps -o rss=,pcpu= -p "$XP" |
 echo "CC: $(sysctl -n net.ipv4.tcp_congestion_control) | qdisc: $(sysctl -n net.core.default_qdisc)"
 echo "Backup: $BK"
 echo -e "${Y}Reboot recommended: reboot${N}"
-echo "Rollback DB: systemctl stop x-ui && cp $BK/x-ui.db $DB && systemctl start x-ui"
+echo "Undo everything: bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh) uninstall"
+echo "1.0" > /etc/xui-turbo/installed
+}
+
+do_status(){
+  RAM_MB=$(awk '/MemTotal/{printf "%d",$2/1024}' /proc/meminfo)
+  echo -e "${C}========== SERVER STATUS ==========${N}"
+  echo "Virt       : $VIRT   Kernel: $(uname -r)"
+  echo "Optimizer  : $([ -f /etc/xui-turbo/installed ] && echo installed || echo 'not installed')"
+  free -m | awk 'NR==2{printf "RAM        : %d / %d MB (%d%%)\n",$3,$2,$3*100/$2}'
+  swapon --show --noheadings 2>/dev/null | awk '{print "Swap       : "$1" "$3" used "$4}'
+  echo "Load       : $(cut -d' ' -f1-3 /proc/loadavg)  (cores: $(nproc))"
+  df -h / | awk 'NR==2{print "Disk /     : "$3" / "$2" ("$5")"}'
+  XP=$(pgrep -f xray-linux | head -1)
+  if [ -n "$XP" ]; then
+    ps -o rss=,pcpu=,etime= -p "$XP" | awk '{printf "Xray       : %d MB RAM, %s%% CPU, up %s\n",$1/1024,$2,$3}'
+    echo "Xray FDs   : $(ls /proc/$XP/fd 2>/dev/null | wc -l) / $(awk '/open files/{print $4}' /proc/$XP/limits)"
+  else echo "Xray       : not running"; fi
+  UP=$(pgrep -f '/usr/local/x-ui/x-ui' | head -1)
+  [ -n "$UP" ] && ps -o rss= -p "$UP" | awk '{printf "x-ui panel : %d MB RAM\n",$1/1024}'
+  echo "TCP conns  : $(ss -Htn state established 2>/dev/null | wc -l) established"
+  if [ -r /proc/sys/net/netfilter/nf_conntrack_count ]; then
+    echo "Conntrack  : $(cat /proc/sys/net/netfilter/nf_conntrack_count) / $(cat /proc/sys/net/netfilter/nf_conntrack_max)"
+  fi
+  echo "CC / qdisc : $(sysctl -n net.ipv4.tcp_congestion_control) / $(sysctl -n net.core.default_qdisc)"
+  RT=$(nstat -az TcpRetransSegs TcpOutSegs 2>/dev/null | awk '/TcpRetransSegs/{r=$2}/TcpOutSegs/{o=$2}END{if(o>0)printf "%.2f",r*100/o}')
+  [ -n "$RT" ] && echo "Retransmit : ${RT}%  (under 1% is good)"
+  echo -e "${C}===================================${N}"
+}
+
+do_uninstall(){
+  BK=$(cat /etc/xui-turbo/backup_dir 2>/dev/null)
+  systemctl disable --now xui-zram xui-net-tune >/dev/null 2>&1
+  rm -f /etc/systemd/system/xui-zram.service /etc/systemd/system/xui-net-tune.service \
+        /usr/local/bin/xui-zram.sh /usr/local/bin/xui-net-tune.sh \
+        /etc/sysctl.d/99-xui-turbo.conf /etc/sysctl.d/99-xui-optimizer.conf \
+        /etc/systemd/system/x-ui.service.d/override.conf \
+        /etc/systemd/journald.conf.d/99-xui-turbo.conf /etc/systemd/journald.conf.d/99-xui.conf \
+        /etc/systemd/system.conf.d/99-xui-limits.conf \
+        /etc/cron.hourly/xui-log-clean /etc/cron.daily/xui-log-clean \
+        /etc/modprobe.d/nf_conntrack.conf
+  sed -i '/# xui-/,+4d' /etc/security/limits.conf
+  if [ -n "$BK" ] && [ -d "$BK" ]; then
+    [ -f "$BK/sysctl.conf" ] && cp -a "$BK/sysctl.conf" /etc/sysctl.conf
+    [ -f "$BK/fstab" ] && cp -a "$BK/fstab" /etc/fstab
+  fi
+  systemctl unmask snapd.service >/dev/null 2>&1
+  if [ -f /etc/xui-turbo/disabled_services ]; then
+    while read -r s; do [ -n "$s" ] && systemctl enable --now "$s" >/dev/null 2>&1; done < /etc/xui-turbo/disabled_services
+  fi
+  systemctl daemon-reexec; systemctl daemon-reload
+  systemctl restart systemd-journald
+  sysctl --system >/dev/null 2>&1
+  ok "All system changes removed, disabled services re-enabled"
+  if [ -n "$BK" ] && [ -f "$BK/x-ui.db" ]; then
+    warn "x-ui database was NOT restored (it may have new users/traffic since)."
+    echo "    To restore the old one: systemctl stop x-ui && cp $BK/x-ui.db /etc/x-ui/x-ui.db && systemctl start x-ui"
+  fi
+  rm -rf /etc/xui-turbo
+  systemctl restart x-ui 2>/dev/null
+  warn "Reboot recommended: reboot"
+}
+
+menu(){
+  clear 2>/dev/null
+  echo -e "${C}"
+  echo "  ╔══════════════════════════════════════╗"
+  echo "  ║     3x-ui TURBO Optimizer  v2        ║"
+  echo "  ║     github.com/vtajook/3x-ui         ║"
+  echo "  ╚══════════════════════════════════════╝${N}"
+  [ "$CT_VIRT" -eq 1 ] && warn "Container ($VIRT): kernel/NIC/zram steps will be skipped"
+  echo "  1) Install / re-apply optimizer"
+  echo "  2) Server status"
+  echo "  3) Uninstall (undo everything)"
+  echo "  0) Exit"
+  read -rp "  Choose: " c
+  case "$c" in 1) do_install;; 2) do_status;; 3) do_uninstall;; *) exit 0;; esac
+}
+
+case "${1:-}" in
+  install) do_install;; status) do_status;; uninstall|remove) do_uninstall;; *) menu;;
+esac

@@ -1,4 +1,4 @@
-# 3x-ui Turbo Optimizer
+# 3x-ui Turbo Optimizer v2
 
 بهینه‌ساز کامل سرورهای 3x-ui (پنل صنایی) برای کم کردن مصرف رم، سی‌پی‌یو و هارد و بالا بردن سرعت.
 
@@ -8,7 +8,15 @@
 bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh)
 ```
 
-بعدش یک بار `reboot` کنید.
+یه منو باز می‌شه: ۱ نصب، ۲ وضعیت سرور، ۳ حذف کامل. بعد از نصب یک بار `reboot` کنید.
+
+دستورهای مستقیم (بدون منو):
+
+| کار | دستور |
+|---|---|
+| نصب | `bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh) install` |
+| وضعیت سرور | `bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh) status` |
+| حذف کامل | `bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh) uninstall` |
 
 ## چه کارهایی می‌کند
 
@@ -26,11 +34,11 @@ bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.s
 
 ## بازگردانی
 
-از همه‌چیز بکاپ گرفته می‌شود در `/root/xui-turbo-backup-*`. برای برگرداندن دیتابیس:
+گزینه‌ی «حذف کامل» همه‌ی تغییرات سیستم رو برمی‌گردونه و سرویس‌هایی که خاموش شده بودن رو دوباره روشن می‌کنه. دیتابیس x-ui خودکار برنمی‌گرده (چون ممکنه کاربر جدید اضافه شده باشه)؛ بکاپش در `/root/xui-turbo-backup-*` هست.
 
-```bash
-systemctl stop x-ui && cp /root/xui-turbo-backup-*/x-ui.db /etc/x-ui/x-ui.db && systemctl start x-ui
-```
+## سرور کانتینری
+
+روی OpenVZ و LXC خودش تشخیص می‌ده و بخش‌هایی که به کرنل دسترسی می‌خوان (zram، کارت شبکه، اولویت پردازش) رو رد می‌کنه تا x-ui خراب نشه.
 
 ## نسخه سبک
 
