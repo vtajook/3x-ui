@@ -241,7 +241,7 @@ renew_now(){
 # does this text look like an SSL-renew job for this panel/IP (and is not ours)?
 is_old_ssl(){
   local t="$1"
-  printf '%s' "$t" | grep -q 'xui-ipssl' && return 1
+  printf '%s' "$t" | grep -qE 'xui-ipssl|xui-domainssl|Domain certificate safety check' && return 1
   printf '%s' "$t" | grep -qiE 'acme\.sh[^|;&]*--(renew|issue)' && return 0
   printf '%s' "$t" | grep -qiE 'acme|certbot|cert|ssl' && \
   printf '%s' "$t" | grep -qF -e "$C_IP" -e 'x-ui' && return 0
