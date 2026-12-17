@@ -1,3 +1,31 @@
+# vtajook/3x-ui — اسکریپت‌های سرورهای 3x-ui
+
+## دستورهای نصب (همیشه ثابت)
+
+این دستورها هیچ‌وقت عوض نمی‌شن. هر آپدیتی که بدیم، همین دستورها آخرین نسخه رو نصب یا آپدیت می‌کنن.
+
+### SSL خودکار دامنه (Cloudflare)
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-domainssl.sh)
+```
+
+منو باز می‌شه. گزینه‌ی ۱: دامنه رو بنویسید و Enter، بعد توکن Cloudflare رو پیست کنید و Enter. توضیح کامل پایین همین صفحه‌ست.
+
+### SSL خودکار برای IP پنل
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.sh)
+```
+
+### بهینه‌ساز Turbo
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-turbo.sh)
+```
+
+---
+
 # 3x-ui Turbo Optimizer v2
 
 بهینه‌ساز کامل سرورهای 3x-ui (پنل صنایی) برای کم کردن مصرف رم، سی‌پی‌یو و هارد و بالا بردن سرعت.
@@ -106,7 +134,14 @@ bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-ipssl.s
 bash <(curl -Ls https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-domainssl.sh)
 ```
 
-منو باز می‌شه. گزینه‌ی ۱ رو بزنید، دامنه(های) اون سرور رو بدید و توکن رو پیست کنید (دیده نمی‌شه). از دفعه‌ی بعد فقط بزنید `xui-domainssl`.
+این دستور همیشه ثابته: هم برای نصب اول، هم برای هر آپدیت بعدی، هم برای باز کردن منو.
+
+منو باز می‌شه. گزینه‌ی ۱ رو بزنید:
+
+1. `Domain:` دامنه‌ی اون سرور رو بنویسید و Enter بزنید.
+2. `Cloudflare token:` توکن رو پیست کنید و Enter بزنید (دیده نمی‌شه، ولی بعدش `Token received` می‌نویسه). دفعه‌های بعد فقط Enter بزنید تا از توکن ذخیره‌شده استفاده کنه.
+
+بعد از نصب، روی همون سرور `xui-domainssl` هم منو رو باز می‌کنه.
 
 | گزینه | کار |
 |---|---|
