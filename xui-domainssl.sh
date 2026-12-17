@@ -271,6 +271,14 @@ act_add(){
   list=$(echo "$list" | tr ',' ' ' | xargs)
   [ -n "$list" ] || { err "No domain given"; return 1; }
   for d in $list; do valid_domain "$d" || { err "Invalid domain: $d"; return 1; }; done
+  if [ -t 0 ] && [ -z "$ENV_CF_TOKEN" ]; then
+    local t
+    if [ -n "$CF_TOKEN_SAVED" ]; then read -rsp "Cloudflare token (Enter = use the saved one): " t
+    else read -rsp "Cloudflare token (paste + Enter, it stays hidden): " t; fi
+    echo
+    t=$(echo "$t" | tr -d '[:space:]')
+    if [ -n "$t" ]; then ENV_CF_TOKEN="$t"; ok "Token received (${#t} characters)"; else ok "Using the saved token"; fi
+  fi
   ensure_setup || return 1
   ensure_token || return 1
   for d in $list; do
@@ -499,12 +507,5 @@ case "${1:-}" in
   update) act_update;;
   uninstall) act_uninstall;;
   install) ensure_setup && act_add "${DOMAIN:-}";;
-  *)
-    if [ -z "$(dom_list)" ] && [ -t 0 ]; then
-      echo -e "${C}== 3x-ui Domain SSL: first setup ==${N}"
-      act_add
-      echo; echo "Done. Next time just run:  xui-domainssl   (menu: list, renew now, add domain, ...)"
-    else
-      menu
-    fi;;
+  *) menu;;
 esac
