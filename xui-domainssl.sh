@@ -217,7 +217,7 @@ ensure_token(){
 issue_one(){
   local d="$1" dir rc; dir=$(cert_dir "$d")
   local -a extra=(); [ -n "${2:-}" ] && extra+=("$2")
-  "$ACME" --issue --dns dns_cf -d "$d" --server letsencrypt --keylength ec-256 --days 80 "${extra[@]}" >>"$LOG" 2>&1 </dev/null
+  "$ACME" --issue --dns dns_cf -d "$d" --server letsencrypt --keylength ec-384 --days 80 "${extra[@]}" >>"$LOG" 2>&1 </dev/null
   rc=$?
   if [ $rc -ne 0 ] && [ $rc -ne 2 ]; then log "issue $d failed rc=$rc"; return 1; fi
   if [ ! -f "$dir/fullchain.pem" ] || ! grep -q '^Le_RealFullChainPath=' "/root/.acme.sh/${d}_ecc/${d}.conf" 2>/dev/null; then
