@@ -199,8 +199,9 @@ ensure_token(){
   local t="${ENV_CF_TOKEN:-$CF_TOKEN_SAVED}"
   [ -z "$t" ] && t=$(sed -n "s/^SAVED_CF_Token='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" /root/.acme.sh/account.conf 2>/dev/null | head -1)
   if [ -z "$t" ] && [ -t 0 ]; then
-    echo "Cloudflare API token needed (Zone:Read + DNS:Edit, All zones)."
-    read -rsp "Paste token (hidden): " t; echo
+    read -rsp "Cloudflare token (paste + Enter, it stays hidden): " t; echo
+    t=$(echo "$t" | tr -d '[:space:]')
+    [ -n "$t" ] && ok "Token received (${#t} characters)"
   fi
   t=$(echo "$t" | tr -d '[:space:]')
   [ -n "$t" ] || { err "No Cloudflare token"; return 1; }
@@ -265,9 +266,7 @@ sni_hint(){
 act_add(){
   local list="$*" d zone n=0
   if [ -z "$list" ] && [ -t 0 ]; then
-    echo "Enter domain(s) for THIS server, separated by space."
-    echo "Example: s2.example.ir   (or *.example.ir for a wildcard)"
-    read -rp "Domain(s): " list
+    read -rp "Domain (e.g. s2.example.ir): " list
   fi
   list=$(echo "$list" | tr ',' ' ' | xargs)
   [ -n "$list" ] || { err "No domain given"; return 1; }
@@ -500,5 +499,12 @@ case "${1:-}" in
   update) act_update;;
   uninstall) act_uninstall;;
   install) ensure_setup && act_add "${DOMAIN:-}";;
-  *) menu;;
+  *)
+    if [ -z "$(dom_list)" ] && [ -t 0 ]; then
+      echo -e "${C}== 3x-ui Domain SSL: first setup ==${N}"
+      act_add
+      echo; echo "Done. Next time just run:  xui-domainssl   (menu: list, renew now, add domain, ...)"
+    else
+      menu
+    fi;;
 esac
