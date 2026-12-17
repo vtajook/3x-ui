@@ -35,6 +35,7 @@ SELF=/usr/local/bin/xui-domainssl
 RAW_URL=https://raw.githubusercontent.com/vtajook/3x-ui/main/xui-domainssl.sh
 CF_API=https://api.cloudflare.com/client/v4
 EMERGENCY_DAYS=7
+VERSION="2.3 (ec-384)"
 
 ENV_CF_TOKEN="${CF_TOKEN:-}"
 
@@ -242,7 +243,7 @@ do_reloaded(){
 renew_one(){   # $1 domain, $2 reason
   local d="$1" why="$2" before after
   before=$(days_left "$d")
-  log "renew $d ($why), $before days left"
+  log "renew $d ($why), $before days left [v$VERSION]"
   if issue_one "$d" "--force"; then
     after=$(days_left "$d")
     st_load "$d"; FAILED=0; LAST_RENEW=$(date +%s); LAST_CHECK=$(date +%s); st_save "$d"
@@ -286,7 +287,7 @@ act_add(){
     echo -e "${B}== $d ==${N}"
     zone=$(cf_zone_of "$CF_Token" "$d") || { err "This token cannot see a Cloudflare zone for $d"; continue; }
     ok "Cloudflare zone: $zone"
-    echo "Requesting certificate (about 1 minute) ..."
+    echo "Requesting certificate (about 1 minute) ..."; log "issue $d [v$VERSION]"
     touch "$HOLD"
     if issue_one "$d" ""; then
       rm -f "$HOLD"
@@ -472,6 +473,7 @@ menu(){
     echo "  ║   3x-ui Domain SSL  (Cloudflare DNS)   ║"
     echo "  ║   github.com/vtajook/3x-ui             ║"
     echo -e "  ╚════════════════════════════════════════╝${N}"
+    echo "  Version $VERSION"
     echo "  Domains: $(dom_list | wc -l)   Rule: every ${CHECK_EVERY}d, renew < ${RENEW_BELOW}d"
     echo
     echo "  1) Add domain + get certificate"
